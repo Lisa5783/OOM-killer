@@ -1,0 +1,14 @@
+# что рендерит manim
+media/
+__pycache__/
+*.pyc
+
+# виртуальное окружение
+venv/
+.venv/
+
+# мусор ОС и редакторов
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
