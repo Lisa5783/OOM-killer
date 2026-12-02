@@ -381,6 +381,41 @@ class World:
         if self.scene:
             self.scene.wait(1.5)
 
+    def overflow(self):
+        self.take(2, 0.8)
+        self.pill("kswapd", YELLOW_)
+        self.say("ниже low: просыпается kswapd и в фоне вытесняет page cache")
+        self.drop("cache", 7, 1.2)
+        self.take(7, 1.2)
+        self.drop("cache", 7, 1.2)
+        self.take(11, 1.5)
+        self.pill("direct reclaim", RED_)
+        self.say("ниже min: direct reclaim, train.py ждёт, чужие страницы уходят в swap")
+        self.swap_out("postgres", 6, 2.0)
+        self.swap_out("firefox", 4, 1.5)
+        self.take(13, 1.8)
+        if not self.scene:
+            return
+
+        self.say("RAM и swap заполнены, освобождать больше нечего", RED_)
+        self.scene.play(Wiggle(VGroup(self.cells, self.slots)), run_time=1.0)
+        counter = text("reclaim: попытка 1 из 16", 20, GREY_A).move_to([GAUGE_X, -2.8, 0])
+        self.scene.play(FadeIn(counter), run_time=0.3)
+        for k in range(2, 17):
+            self.scene.play(Transform(counter, text(f"reclaim: попытка {k} из 16", 20, GREY_A).move_to(counter)),
+                            run_time=0.1)
+        self.say("прогресса нет: ядро вызывает out_of_memory()", RED_)
+
+        top = HEAP_Y + self.rss_t.get_value() * K
+        request = Arrow([COL_X + 0.65, top, 0], self.cells.get_left(), buff=0.1,
+                        stroke_width=4, color=RED_, max_tip_length_to_length_ratio=0.06)
+        self.scene.play(GrowArrow(request), run_time=0.6)
+        self.scene.play(Flash(request.get_end(), color=RED_, flash_radius=0.4), run_time=0.6)
+        oom = code("out_of_memory()", 40, RED_).move_to(self.cells)
+        bg = BackgroundRectangle(oom, color=BLACK, fill_opacity=0.85, buff=0.25)
+        self.scene.play(FadeIn(bg), Write(oom), run_time=1.0)
+        self.scene.wait(1.5)
+
 
 class Normal(Scene):
     def construct(self):
@@ -400,5 +435,15 @@ class Leak(Scene):
         title = text("2. Начало утечки", 32, CYAN).to_edge(UP, buff=0.3)
         self.add(title, w.show(self))
         w.leak()
+
+
+class Overflow(Scene):
+    def construct(self):
+        w = World()
+        w.leak()
+        title = text("3. Переполнение памяти", 32, CYAN).to_edge(UP, buff=0.3)
+        self.add(title, w.show(self))
+        w.say("утечка продолжается")
+        w.overflow()
 
 
