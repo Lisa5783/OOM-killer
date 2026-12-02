@@ -1,0 +1,338 @@
+# OOM-killer в Linux: анимация по плану из презентации
+# черновик одной сцены:  manim -pql oom_killer.py Normal
+# все сцены в 1080p:     manim -qh --fps 30 -a oom_killer.py
+#
+# сцены: Normal -> Leak -> Overflow -> Decide -> Kill
+
+from manim import *
+import random
+
+config.background_color = BLACK
+
+FONT = "Times New Roman"
+MONO = "DejaVu Sans Mono"
+
+# палитра как в референсном ролике
+CYAN = "#65CCE4"
+TEAL = "#0E2A30"       # тёмная заливка бирюзовых блоков
+GREEN = "#83B46B"
+YELLOW_ = "#E4F520"
+ORANGE = "#E0913A"
+RED_ = "#C84D42"
+SOFT = "#B8C4C6"       # светло-серые рамки
+
+colors = {
+    "kernel": "#3a3a3a",
+    "sshd": GREEN,
+    "postgres": CYAN,
+    "firefox": "#D4DC3A",
+    "train.py": RED_,
+    "cache": "#5f5f5f",
+    "free": "#141414",
+}
+names = ["sshd", "postgres", "firefox", "train.py"]
+
+ROWS, COLS = 6, 10
+RAM_SIZE = ROWS * COLS
+SWAP_SIZE = 10
+TOTAL = RAM_SIZE + SWAP_SIZE
+
+# пороги свободной памяти, в страницах
+HIGH, LOW, MIN = 12, 8, 4
+
+# где что стоит на экране
+COL_X = -5.55          # столбик адресного пространства train.py
+HEAP_Y = -1.45         # отсюда растёт heap
+K = 0.07               # высота одной страницы heap
+RAM_POS = [-0.9, 0.9, 0]
+GAUGE_X = 2.75
+BOARD_X = 3.75
+BAR_X = 5.05
+EVENT = [-3.55, 2.55, 0]
+
+# с чего всё начинается
+start = {"kernel": 4, "sshd": 2, "postgres": 10, "firefox": 8, "train.py": 4, "cache": 14}
+
+
+def text(s, size=24, color=WHITE, font=FONT, **kwargs):
+    return Text(s, font=font, font_size=size, color=color, **kwargs)
+
+
+def code(s, size=20, color=WHITE, **kwargs):
+    return Text(s, font=MONO, font_size=size, color=color, **kwargs)
+
+
+def make_grid(rows, cols):
+    cells = VGroup()
+    for _ in range(rows * cols):
+        sq = Square(0.34, stroke_width=1.5, stroke_color="#2f2f2f")
+        sq.set_fill(colors["free"], 1)
+        cells.add(sq)
+    cells.arrange_in_grid(rows, cols, buff=0.06)
+    return cells
+
+
+def start_ram():
+    owners = []
+    for name, n in start.items():
+        owners += [name] * n
+    owners += ["free"] * (RAM_SIZE - len(owners))
+    places = random.Random(7).sample(range(RAM_SIZE), RAM_SIZE)
+    return {i: owner for i, owner in zip(places, owners)}
+
+
+def gauge_color(free):
+    if free > HIGH:
+        return GREEN
+    if free > LOW:
+        return YELLOW_
+    if free > MIN:
+        return ORANGE
+    return RED_
+
+
+class World:
+    """Состояние памяти + его отрисовка.
+
+    Пока scene = None, методы только меняют состояние. Так каждая сцена
+    может быстро "прокрутить" предыдущие и начать с того же места.
+    """
+
+    def __init__(self):
+        self.ram = start_ram()
+        # порядок, в котором ядро отдаёт свободные страницы
+        self.order = random.Random(11).sample(range(RAM_SIZE), RAM_SIZE)
+        self.swap = [None] * SWAP_SIZE
+        self.taken = []
+        self.scene = None
+        self.caption = None
+        self.pill_obj = None
+
+    # ---- подсчёты ----
+
+    def count(self, owner):
+        return sum(1 for o in self.ram.values() if o == owner)
+
+    def pages(self, name):
+        # RSS + swap, как в oom_badness()
+        return self.count(name) + sum(1 for o in self.swap if o == name)
+
+    def score(self, name):
+        return round(self.pages(name) / TOTAL * 1000)
+
+    # ---- отрисовка ----
+
+    def show(self, scene):
+        self.scene = scene
+        self.free_t = ValueTracker(self.count("free"))
+        self.rss_t = ValueTracker(self.count("train.py"))
+        self.reserve_t = ValueTracker(0)
+        self.pages_t = {n: ValueTracker(self.pages(n)) for n in names}
+
+        self.cells = make_grid(ROWS, COLS).move_to(RAM_POS)
+        for i, owner in self.ram.items():
+            self.cells[i].set_fill(colors[owner], 1)
+        ram_box = RoundedRectangle(corner_radius=0.12, width=self.cells.width + 0.3, height=self.cells.height + 0.3,
+                                   stroke_color=CYAN, stroke_width=2, fill_color=TEAL, fill_opacity=1).move_to(self.cells)
+        ram_label = text("RAM", 22, CYAN, weight=BOLD).next_to(ram_box, UP, buff=0.1)
+
+        self.slots = make_grid(1, SWAP_SIZE).next_to(self.cells, DOWN, buff=0.75)
+        for k, owner in enumerate(self.swap):
+            if owner:
+                self.slots[k].set_fill(colors[owner], 1)
+        swap_box = RoundedRectangle(corner_radius=0.12, width=self.slots.width + 0.3, height=self.slots.height + 0.3,
+                                    stroke_color=SOFT, stroke_width=2, fill_color="#1a1a1a", fill_opacity=1).move_to(self.slots)
+        swap_label = text("swap", 20, SOFT, weight=BOLD).next_to(swap_box, UP, buff=0.08)
+
+        legend = self.make_legend().next_to(self.slots, DOWN, buff=0.35)
+        self.column = self.make_column()
+        self.gauge = self.make_gauge()
+        self.board = self.make_board()
+        return VGroup(ram_box, ram_label, self.cells, swap_box, swap_label, self.slots, legend,
+                      self.column, self.gauge, self.board)
+
+    def make_legend(self):
+        items = VGroup()
+        for label, key in [("ядро", "kernel"), ("sshd", "sshd"), ("postgres", "postgres"),
+                           ("firefox", "firefox"), ("train.py", "train.py"),
+                           ("page cache", "cache"), ("свободно", "free")]:
+            sq = Square(0.2, stroke_width=1, stroke_color=GREY_D, fill_color=colors[key], fill_opacity=1)
+            items.add(VGroup(sq, text(label, 15, GREY_B).next_to(sq, RIGHT, buff=0.08)))
+        items.arrange_in_grid(rows=2, buff=(0.3, 0.12), cell_alignment=LEFT)
+        return items
+
+    def make_column(self):
+        x = COL_X
+        frame = RoundedRectangle(corner_radius=0.1, width=1.3, height=4.8, stroke_color=SOFT, stroke_width=2).move_to([x, 0.2, 0])
+
+        def segment(y0, h, label):
+            r = Rectangle(width=1.1, height=h, stroke_width=1.5, stroke_color=SOFT, fill_color="#1E2B2D", fill_opacity=1)
+            r.move_to([x, y0 + h / 2, 0])
+            return VGroup(r, text(label, 16, GREY_B).move_to(r))
+
+        segments = VGroup(segment(-2.2, 0.45, "code"), segment(-1.75, 0.3, "data"),
+                          segment(2.15, 0.45, "stack"))
+
+        def heap():
+            h = max(self.rss_t.get_value() * K, 0.001)
+            r = Rectangle(width=1.1, height=h, stroke_width=0, fill_color=colors["train.py"], fill_opacity=0.9)
+            return r.move_to([x, HEAP_Y + h / 2, 0])
+
+        def reserve():
+            h = self.reserve_t.get_value() * K
+            if h < 0.01:
+                return VMobject()
+            top = HEAP_Y + self.rss_t.get_value() * K
+            r = Rectangle(width=1.1, height=h, stroke_color=YELLOW_, stroke_width=2)
+            return DashedVMobject(r.move_to([x, top + h / 2, 0]), num_dashes=20)
+
+        heap_label = text("heap", 16, WHITE).move_to([x, HEAP_Y + 0.14, 0])
+        self.col_title = text("train.py", 26, colors["train.py"]).next_to(frame, UP, buff=0.15)
+        sub = text("виртуальная память", 16, GREY_B).next_to(frame, DOWN, buff=0.1)
+        self.col_frame = frame
+        self.col_fade = VGroup(segments, sub, heap_label)
+        return VGroup(frame, segments, always_redraw(heap), always_redraw(reserve),
+                      heap_label, self.col_title, sub)
+
+    def make_gauge(self):
+        x, bottom = GAUGE_X, -1.6
+        frame = Rectangle(width=0.5, height=4, stroke_color=SOFT, stroke_width=2).move_to([x, bottom + 2, 0])
+
+        def fill():
+            f = self.free_t.get_value()
+            h = max(min(f, 20) * 0.2, 0.001)
+            r = Rectangle(width=0.5, height=h, stroke_width=0, fill_color=gauge_color(f), fill_opacity=0.85)
+            return r.move_to([x, bottom + h / 2, 0])
+
+        marks = VGroup()
+        for value, label in [(HIGH, "high"), (LOW, "low"), (MIN, "min")]:
+            y = bottom + value * 0.2
+            line = Line([x - 0.35, y, 0], [x + 0.35, y, 0], color=GREY_A, stroke_width=2)
+            marks.add(line, text(label, 16, GREY_A).next_to(line, RIGHT, buff=0.08))
+
+        title = text("свободно", 18, CYAN, weight=BOLD).next_to(frame, UP, buff=0.15)
+        num = always_redraw(lambda: text(f"{round(self.free_t.get_value())} стр.", 18)
+                            .next_to(frame, DOWN, buff=0.12))
+        return VGroup(always_redraw(fill), frame, marks, title, num)
+
+    def make_board(self):
+        board = VGroup(text("oom_score", 20, CYAN, weight=BOLD).move_to([BOARD_X + 1.3, 2.85, 0]))
+        self.board_labels = VGroup()
+        for k, n in enumerate(names):
+            y = 2.3 - 0.6 * k
+            label = text(n, 20, colors[n]).move_to([BOARD_X, y, 0], aligned_edge=LEFT)
+            self.board_labels.add(label)
+
+            def bar(n=n, y=y):
+                w = max(self.pages_t[n].get_value() / TOTAL * 1.6, 0.02)
+                r = Rectangle(width=w, height=0.3, stroke_width=0, fill_color=colors[n], fill_opacity=0.85)
+                return r.move_to([BAR_X, y, 0], aligned_edge=LEFT)
+
+            def num(n=n, y=y):
+                v = self.pages_t[n].get_value()
+                x = BAR_X + max(v / TOTAL * 1.6, 0.02) + 0.12
+                return text(str(round(v / TOTAL * 1000)), 18).move_to([x, y, 0], aligned_edge=LEFT)
+
+            board.add(label, always_redraw(bar), always_redraw(num))
+        return board
+
+    # ---- подписи ----
+
+    def say(self, s, color=WHITE):
+        if not self.scene:
+            return
+        new = text(s, 24, color).to_edge(DOWN, buff=0.35)
+        if self.caption is None:
+            self.scene.play(FadeIn(new, shift=UP * 0.1), run_time=0.5)
+        else:
+            self.scene.play(FadeOut(self.caption, shift=UP * 0.1), FadeIn(new, shift=UP * 0.1), run_time=0.5)
+        self.caption = new
+
+    def pill(self, s, color):
+        if not self.scene:
+            return
+        t = text(s, 18, color)
+        box = SurroundingRectangle(t, color=color, buff=0.1, corner_radius=0.1)
+        new = VGroup(box, t).move_to([GAUGE_X, -2.3, 0])
+        anims = [FadeIn(new, scale=1.2)]
+        if self.pill_obj:
+            anims.append(FadeOut(self.pill_obj))
+        self.scene.play(*anims, run_time=0.5)
+        self.pill_obj = new
+
+    # ---- изменения памяти ----
+
+    def sync(self):
+        anims = [self.free_t.animate.set_value(self.count("free")),
+                 self.rss_t.animate.set_value(self.count("train.py"))]
+        for n in names:
+            anims.append(self.pages_t[n].animate.set_value(self.pages(n)))
+        return anims
+
+    def next_free(self, n):
+        return [i for i in self.order if self.ram[i] == "free"][:n]
+
+    def fault(self, run_time=0.8):
+        """Одна страница через page fault, со стрелкой из heap."""
+        i = self.next_free(1)[0]
+        self.ram[i] = "train.py"
+        self.taken.append(i)
+        if not self.scene:
+            return
+        top = HEAP_Y + self.rss_t.get_value() * K
+        arrow = Arrow([COL_X + 0.65, top, 0], self.cells[i].get_center(), buff=0.05,
+                      stroke_width=3, color=YELLOW_, max_tip_length_to_length_ratio=0.06)
+        label = text("page fault", 18, YELLOW_).next_to(arrow.get_center(), UP, buff=0.1)
+        self.scene.play(GrowArrow(arrow), FadeIn(label), run_time=run_time * 0.5)
+        self.scene.play(self.cells[i].animate.set_fill(colors["train.py"], 1),
+                        FadeOut(arrow), FadeOut(label),
+                        self.reserve_t.animate.increment_value(-1), *self.sync(),
+                        run_time=run_time * 0.5)
+
+    def take(self, n, run_time=1.0, from_reserve=False):
+        idx = self.next_free(n)
+        for i in idx:
+            self.ram[i] = "train.py"
+        self.taken += idx
+        if not self.scene:
+            return
+        extra = [self.reserve_t.animate.increment_value(-n)] if from_reserve else []
+        self.scene.play(LaggedStart(*[self.cells[i].animate.set_fill(colors["train.py"], 1) for i in idx],
+                                    lag_ratio=0.15),
+                        *extra, *self.sync(), run_time=run_time)
+
+    def release(self, n, run_time=0.8):
+        idx = self.taken[-n:]
+        self.taken = self.taken[:-n]
+        for i in idx:
+            self.ram[i] = "free"
+        if self.scene:
+            self.scene.play(*[self.cells[i].animate.set_fill(colors["free"], 1) for i in idx],
+                            *self.sync(), run_time=run_time)
+
+    def drop(self, owner, n, run_time=1.0):
+        idx = [i for i in self.order if self.ram[i] == owner][:n]
+        for i in idx:
+            self.ram[i] = "free"
+        if self.scene:
+            self.scene.play(LaggedStart(*[self.cells[i].animate.set_fill(colors["free"], 1) for i in idx],
+                                        lag_ratio=0.1),
+                            *self.sync(), run_time=run_time)
+
+    def swap_out(self, owner, n, run_time=1.5):
+        idx = [i for i in self.order if self.ram[i] == owner][:n]
+        slots = [k for k in range(SWAP_SIZE) if self.swap[k] is None][:n]
+        for i, k in zip(idx, slots):
+            self.ram[i] = "free"
+            self.swap[k] = owner
+        if not self.scene:
+            return
+        ghosts = [self.cells[i].copy() for i in idx]
+        self.scene.play(LaggedStart(*[g.animate.move_to(self.slots[k]) for g, k in zip(ghosts, slots)],
+                                    lag_ratio=0.15),
+                        *[self.cells[i].animate.set_fill(colors["free"], 1) for i in idx],
+                        *self.sync(), run_time=run_time)
+        for k in slots:
+            self.slots[k].set_fill(colors[owner], 1)
+        self.scene.remove(*ghosts)
+
