@@ -336,3 +336,69 @@ class World:
             self.slots[k].set_fill(colors[owner], 1)
         self.scene.remove(*ghosts)
 
+    # ---- сюжет ----
+
+    def normal(self):
+        uptime = text("работает 1 ч", 18, GREY_B).move_to([COL_X, -2.95, 0])
+        if self.scene:
+            self.scene.play(FadeIn(uptime))
+        for hours in [3, 5]:
+            if self.scene:
+                ev = code("malloc(8 КБ)", 18, YELLOW_).move_to(EVENT)
+                self.scene.play(FadeIn(ev), self.reserve_t.animate.set_value(2), run_time=0.6)
+            self.fault(0.9)
+            self.fault(0.9)
+            if self.scene:
+                self.scene.wait(0.6)
+                ev2 = code("free()", 18, GREY_A).move_to(EVENT)
+                self.scene.play(FadeOut(ev), FadeIn(ev2), run_time=0.3)
+            self.release(2)
+            if self.scene:
+                new_uptime = text(f"работает {hours} ч", 18, GREY_B).move_to(uptime)
+                self.scene.play(FadeOut(ev2), Transform(uptime, new_uptime), run_time=0.5)
+                self.scene.wait(0.4)
+
+    def leak(self):
+        if self.scene:
+            snippet = code("while (1) { p = malloc(4096); memset(p, 1, 4096); }   // free() нет",
+                           16, GREY_A, t2c={"// free() нет": RED_}).move_to([-0.9, -2.85, 0])
+            self.say("в цикле появляется malloc() без free()")
+            self.scene.play(FadeIn(snippet), run_time=0.8)
+            self.scene.wait(0.8)
+            ev = code("malloc() → OK", 18, YELLOW_).move_to(EVENT)
+            self.scene.play(FadeIn(ev), self.reserve_t.animate.set_value(9), run_time=1.0)
+            self.say("malloc() сразу отвечает OK, но это только виртуальные адреса")
+            self.scene.wait(1.2)
+            self.scene.play(FadeOut(ev), run_time=0.3)
+            self.say("физическая страница появляется при первой записи, через page fault")
+        for _ in range(3):
+            self.fault(1.0)
+        self.take(6, 2.0, from_reserve=True)
+        self.say("RSS растёт, а с ним и oom_score у train.py")
+        if self.scene:
+            self.scene.wait(1.5)
+        self.say("свободной памяти уже меньше порога high", YELLOW_)
+        if self.scene:
+            self.scene.wait(1.5)
+
+
+class Normal(Scene):
+    def construct(self):
+        w = World()
+        title = text("1. Обычная работа", 32, CYAN).to_edge(UP, buff=0.3)
+        world = w.show(self)
+        self.play(FadeIn(title), FadeIn(world), run_time=1.5)
+        w.say("train.py работает часами, расход памяти почти не меняется")
+        w.normal()
+        w.say("памяти с запасом: OOM-killer не вызывается, train.py ниже postgres и firefox по oom_score", GREEN)
+        self.wait(2.0)
+
+
+class Leak(Scene):
+    def construct(self):
+        w = World()
+        title = text("2. Начало утечки", 32, CYAN).to_edge(UP, buff=0.3)
+        self.add(title, w.show(self))
+        w.leak()
+
+
