@@ -416,6 +416,39 @@ class World:
         self.scene.play(FadeIn(bg), Write(oom), run_time=1.0)
         self.scene.wait(1.5)
 
+    def kill(self):
+        s = self.scene
+        sig = text("SIGKILL", 30, RED_).next_to(self.col_title, RIGHT, buff=0.6)
+        s.play(FadeIn(sig, shift=LEFT * 0.4), Flash(self.col_title, color=RED_, line_length=0.25), run_time=0.8)
+        s.play(Create(Cross(self.col_title, stroke_color=RED_, stroke_width=5)), run_time=0.6)
+        self.say("train.py получает SIGKILL: его нельзя перехватить или проигнорировать")
+        s.wait(1.0)
+
+        self.say("oom_reaper сразу освобождает анонимную память train.py")
+        idx = [i for i in self.order if self.ram[i] == "train.py"]
+        for i in idx:
+            self.ram[i] = "free"
+        if self.pill_obj:
+            s.play(FadeOut(self.pill_obj), run_time=0.3)
+            self.pill_obj = None
+        s.play(LaggedStart(*[self.cells[i].animate.set_fill(colors["free"], 1) for i in idx], lag_ratio=0.03),
+               *self.sync(), run_time=2.5)
+        s.play(self.col_fade.animate.set_opacity(0.2), self.col_frame.animate.set_stroke(opacity=0.3),
+               FadeOut(sig), run_time=0.8)
+        self.say("свободной памяти снова больше порога high", GREEN)
+        s.wait(1.0)
+
+        term_bg = RoundedRectangle(corner_radius=0.1, width=10.2, height=0.75, fill_color="#0d0f12",
+                                   fill_opacity=1, stroke_color=GREY_D).move_to([0.75, -2.75, 0])
+        log = code(f"$ dmesg | tail -1\nOut of memory: Killed process 4242 (train.py) "
+                   f"anon-rss:{len(idx) * 4}kB oom_score_adj:0",
+                   15, GREY_A, line_spacing=0.8).move_to(term_bg)
+        s.play(FadeIn(term_bg), run_time=0.4)
+        s.play(AddTextLetterByLetter(log, time_per_char=0.025))
+        self.say("остальные процессы продолжают работать")
+        s.play(*[Indicate(l, scale_factor=1.1) for l in self.board_labels[:3]], run_time=1.0)
+        s.wait(1.5)
+
 
 class Normal(Scene):
     def construct(self):
@@ -447,3 +480,75 @@ class Overflow(Scene):
         w.overflow()
 
 
+class Decide(Scene):
+    def construct(self):
+        w = World()
+        w.leak()
+        w.overflow()
+
+        title = text("4. Выбор процесса", 32, CYAN).to_edge(UP, buff=0.3)
+        formula = text("score = (RSS + swap + page tables) / все страницы × 1000 + oom_score_adj",
+                       22, YELLOW_).next_to(title, DOWN, buff=0.3)
+        self.play(FadeIn(title), run_time=0.5)
+        self.play(Write(formula), run_time=1.5)
+
+        rows = [("init (PID 1)", GREY_B), ("kthreadd", GREY_B), ("sshd", colors["sshd"]),
+                ("postgres", colors["postgres"]), ("firefox", colors["firefox"]), ("train.py", colors["train.py"])]
+        labels, bars, nums = {}, {}, {}
+        scale = 6.5 / 1000
+        for k, (name, color) in enumerate(rows):
+            y = 1.6 - 0.75 * k
+            labels[name] = text(name, 26, color).move_to([-6.3, y, 0], aligned_edge=LEFT)
+            if name in names:
+                sc = w.score(name)
+                bars[name] = Rectangle(width=max(sc * scale, 0.03), height=0.42, stroke_width=0,
+                                       fill_color=color, fill_opacity=0.85).move_to([-3.4, y, 0], aligned_edge=LEFT)
+                nums[name] = text(str(sc), 24).next_to(bars[name], RIGHT, buff=0.15)
+
+        self.play(LaggedStart(*[FadeIn(l, shift=RIGHT * 0.2) for l in labels.values()], lag_ratio=0.1), run_time=1.2)
+        self.play(LaggedStart(*[GrowFromEdge(bars[n], LEFT) for n in names], lag_ratio=0.15),
+                  LaggedStart(*[FadeIn(nums[n]) for n in names], lag_ratio=0.15), run_time=1.5)
+        caption = text("oom_badness() считает каждый процесс", 24).to_edge(DOWN, buff=0.35)
+        self.play(FadeIn(caption), run_time=0.5)
+        self.wait(0.8)
+
+        # кто не участвует
+        skip = VGroup(*[text("не участвует", 24, GREY).move_to([-3.4, labels[n].get_y(), 0], aligned_edge=LEFT)
+                        for n in ["init (PID 1)", "kthreadd"]])
+        new_caption = text("init и потоки ядра не рассматриваются", 24).to_edge(DOWN, buff=0.35)
+        self.play(FadeIn(skip), FadeOut(caption), FadeIn(new_caption), run_time=0.8)
+        caption = new_caption
+        self.wait(1.2)
+
+        tag = text("oom_score_adj = −1000", 22, GREEN).move_to([3.6, labels["sshd"].get_y(), 0])
+        new_caption = text("sshd защищён: с −1000 процесс никогда не выбирается", 24).to_edge(DOWN, buff=0.35)
+        self.play(FadeIn(tag, shift=LEFT * 0.2), FadeOut(caption), FadeIn(new_caption), run_time=0.8)
+        caption = new_caption
+        short = bars["sshd"].copy().stretch_to_fit_width(0.03).align_to(bars["sshd"], LEFT)
+        self.play(Transform(bars["sshd"], short),
+                  Transform(nums["sshd"], text("не участвует", 24, GREY).move_to(nums["sshd"], aligned_edge=LEFT)),
+                  labels["sshd"].animate.set_color(GREY_B), run_time=1.0)
+        self.wait(1.0)
+
+        new_caption = text("из оставшихся выбирается процесс с максимальной оценкой", 24).to_edge(DOWN, buff=0.35)
+        self.play(FadeOut(caption), FadeIn(new_caption), run_time=0.5)
+        caption = new_caption
+        victim = VGroup(labels["train.py"], bars["train.py"], nums["train.py"])
+        frame = SurroundingRectangle(victim, color=RED_, buff=0.15, corner_radius=0.1)
+        self.play(Create(frame), run_time=0.8)
+        rss = w.count("train.py")
+        new_caption = text(f"train.py: {rss} страниц в RAM, его завершение освободит больше всего памяти",
+                           24, RED_).to_edge(DOWN, buff=0.35)
+        self.play(FadeOut(caption), FadeIn(new_caption), run_time=0.5)
+        self.wait(2.5)
+
+
+class Kill(Scene):
+    def construct(self):
+        w = World()
+        w.leak()
+        w.overflow()
+        title = text("5. Выгрузка процесса", 32, CYAN).to_edge(UP, buff=0.3)
+        self.add(title, w.show(self))
+        self.wait(0.5)
+        w.kill()
